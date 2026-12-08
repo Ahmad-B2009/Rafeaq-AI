@@ -5,9 +5,9 @@ import { motion, AnimatePresence } from 'framer-motion'
 import Iridescence from '../components/Iridescence'
 import ProfileCard from '../components/ProfileCard'
 import { RafeeqIcon } from '../components/RafeeqIcon.jsx'
+import supabase from '../lib/supabaseClient'
 
-const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID
-const LOADING_DURATION = 15000
+const LOADING_DURATION = 900
 
 const STAGES = [
   [0, 'نرتّب لك مساحة دراسة هادئة...'],
@@ -39,13 +39,6 @@ const FEATURES = [
     text: 'نظّم جلسات التركيز والدراسة.',
   },
 ]
-
-function decodeJwt(token) {
-  const part = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
-  const bin = atob(part.padEnd(Math.ceil(part.length / 4) * 4, '='))
-  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0))
-  return JSON.parse(new TextDecoder().decode(bytes))
-}
 
 function RafeeqLogo({ small = false }) {
   return (
@@ -81,15 +74,17 @@ function LoginBackground() {
 export default function Login() {
   const nav = useNavigate()
 
-  const [username, setUsername] = useState('')
+  const [authMode, setAuthMode] = useState('login')
+  const [fullName, setFullName] = useState('')
+  const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [errors, setErrors] = useState({})
+  const [notice, setNotice] = useState('')
   const [shake, setShake] = useState(0)
   const [loading, setLoading] = useState(false)
   const [showSplash, setShowSplash] = useState(false)
   const [displayName, setDisplayName] = useState('')
   const [progress, setProgress] = useState(0)
-  const [googleReady, setGoogleReady] = useState(false)
   const [showPass, setShowPass] = useState(false)
   const [capsOn, setCapsOn] = useState(false)
   const [online, setOnline] = useState(
@@ -101,20 +96,34 @@ export default function Login() {
   const passRef = useRef(null)
 
   useEffect(() => {
-    const token = localStorage.getItem('rafeaq_token')
-    const user = localStorage.getItem('rafeaq_user')
+    let active = true
 
-    if (token && user && !sessionStorage.getItem('just_logged_out')) {
-      startLoading(
-        user,
-        localStorage.getItem('rafeaq_name') || user,
-        token,
-        null,
-        null,
-        'returning'
-      )
+    async function restoreSession() {
+      if (!supabase) return
+
+      try {
+        const { data, error } = await supabase.auth.getSession()
+        if (!active) return
+        if (error) throw error
+
+        if (sessionStorage.getItem('just_logged_out')) {
+          sessionStorage.removeItem('just_logged_out')
+          const { error: signOutError } = await supabase.auth.signOut()
+          if (signOutError) throw signOutError
+          return
+        }
+
+        if (data.session) startLoading(data.session)
+      } catch (error) {
+        console.error('Unable to restore Supabase session:', error)
+        if (active) fail('general', 'تعذر التحقق من جلستك. حاول تسجيل الدخول مرة أخرى.')
+      }
     }
 
+    restoreSession()
+    return () => {
+      active = false
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -143,69 +152,28 @@ export default function Login() {
     return () => window.clearInterval(timerRef.current)
   }, [])
 
-  useEffect(() => {
-    if (!GOOGLE_CLIENT_ID) return
-
-    const init = () => {
-      try {
-        window.google.accounts.id.initialize({
-          client_id: GOOGLE_CLIENT_ID,
-          callback: (r) => {
-            try {
-              const p = decodeJwt(r.credential)
-
-              startLoading(
-                p.email,
-                p.name,
-                'google_' + p.sub,
-                p.picture,
-                p.email,
-                'gmail'
-              )
-            } catch {
-              fail('general', 'تعذر تسجيل الدخول بـ Google، حاول مرة ثانية.')
-            }
-          },
-        })
-
-        setGoogleReady(true)
-      } catch (e) {
-        console.error('Google init error:', e)
-      }
-    }
-
-    if (window.google?.accounts?.id) {
-      init()
-      return
-    }
-
-    let script = document.querySelector(
-      'script[src="https://accounts.google.com/gsi/client"]'
-    )
-
-    if (!script) {
-      script = document.createElement('script')
-      script.src = 'https://accounts.google.com/gsi/client'
-      script.async = true
-      document.body.appendChild(script)
-    }
-
-    script.addEventListener('load', init)
-
-    return () => script.removeEventListener('load', init)
-
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
   function fail(field, message) {
     setErrors({ [field]: message })
     setShake((s) => s + 1)
   }
 
-  function startLoading(userId, name, tokenParam, picture, email, method) {
+  function startLoading(session) {
     if (timerRef.current) return
 
-    setDisplayName(name || userId || '')
+    const user = session?.user
+    if (!user || !session.access_token) {
+      fail('general', 'لم تكتمل بيانات الحساب. حاول تسجيل الدخول مرة أخرى.')
+      return
+    }
+
+    const accountEmail = user.email || ''
+    const name =
+      user.user_metadata?.full_name ||
+      user.user_metadata?.name ||
+      accountEmail.split('@')[0] ||
+      'طالب رفيق'
+
+    setDisplayName(name)
     setShowSplash(true)
     setProgress(0)
 
@@ -224,93 +192,123 @@ export default function Login() {
         window.clearInterval(timerRef.current)
         timerRef.current = null
 
-        sessionStorage.removeItem('just_logged_out')
-
-        localStorage.setItem('rafeaq_user', userId)
-        localStorage.setItem('rafeaq_name', name)
-        localStorage.setItem(
-          'rafeaq_token',
-          tokenParam || 'user_' + Date.now()
-        )
-        localStorage.setItem('rafeaq_login_time', Date.now().toString())
-        sessionStorage.setItem('rafeaq_skip_os_boot', '1')
-
-        if (email) {
-          fetch('/api/users/save', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email,
-              name,
-              token: tokenParam,
-              method,
-              picture,
-            }),
-          }).catch(() => {})
+        try {
+          sessionStorage.removeItem('just_logged_out')
+          localStorage.setItem(
+            'rafeaq_user',
+            JSON.stringify({ id: user.id, email: accountEmail, name })
+          )
+          localStorage.setItem('rafeaq_name', name)
+          localStorage.setItem('rafeaq_email', accountEmail)
+          localStorage.setItem('rafeaq_token', session.access_token)
+          localStorage.setItem('rafeaq_login_time', Date.now().toString())
+          sessionStorage.setItem('rafeaq_skip_os_boot', '1')
+        } catch (error) {
+          console.error('Unable to save signed-in user:', error)
+          setShowSplash(false)
+          fail('general', 'تم التحقق من الحساب، لكن تعذر حفظ الجلسة على هذا الجهاز.')
+          return
         }
 
-        nav('/dashboard')
+        nav('/dashboard', { replace: true })
       }
     }, 100)
   }
 
-  function loginWithGoogle() {
-    setErrors({})
-
-    if (!GOOGLE_CLIENT_ID) {
-      console.error(
-        'VITE_GOOGLE_CLIENT_ID غير مضاف في إعدادات المشروع (Vercel)'
-      )
-      fail('general', 'تسجيل الدخول بـ Google غير متاح حالياً.')
-      return
-    }
-
-    if (!googleReady) {
-      fail('general', 'جاري تجهيز Google... حاول بعد ثانية.')
-      return
-    }
-
-    window.google.accounts.id.prompt((n) => {
-      if (n.isNotDisplayed?.() || n.isSkippedMoment?.()) {
-        fail(
-          'general',
-          'نافذة Google ما ظهرت. تأكد أنك ما مانع النوافذ المنبثقة ثم حاول مرة ثانية.'
-        )
-      }
-    })
+  function getAuthErrorMessage(error) {
+    const message = error?.message || ''
+    if (/invalid login credentials/i.test(message)) return 'البريد الإلكتروني أو كلمة المرور غير صحيحة.'
+    if (/email not confirmed/i.test(message)) return 'يرجى تأكيد بريدك الإلكتروني أولاً.'
+    if (/already registered|already been registered/i.test(message)) return 'هذا البريد مسجّل بالفعل. سجّل الدخول بدلاً من إنشاء حساب جديد.'
+    if (/password.*(weak|short)|at least 6 characters/i.test(message)) return 'كلمة المرور يجب أن تحتوي على 6 أحرف على الأقل.'
+    return message || 'تعذر إكمال العملية. حاول مرة أخرى.'
   }
 
-  async function handleLogin() {
+  async function loginWithGoogle() {
+    setErrors({})
+    setNotice('')
+
+    if (!supabase) {
+      fail('general', 'تسجيل الدخول غير مهيأ. تحقق من إعدادات Supabase للمشروع.')
+      return
+    }
+
+    setLoading(true)
+    sessionStorage.removeItem('just_logged_out')
+    try {
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: `${window.location.origin}/login`,
+          queryParams: { prompt: 'select_account' },
+        },
+      })
+      if (error) throw error
+    } catch (error) {
+      setLoading(false)
+      fail('general', getAuthErrorMessage(error))
+    }
+  }
+
+  async function handleSubmit(event) {
+    event.preventDefault()
     if (loading) return
 
-    const u = username.trim()
-    const p = password.trim()
+    const normalizedEmail = email.trim().toLowerCase()
+    const normalizedName = fullName.trim()
 
-    if (!u && !p) return fail('general', 'اكتب المعرف والرمز')
-    if (!u) return fail('username', 'اكتب المعرف')
-    if (u.length < 3) {
-      return fail('username', 'المعرف قصير - 3 حروف على الأقل')
+    if (authMode === 'signup' && !normalizedName) {
+      return fail('fullName', 'اكتب اسمك الكامل.')
     }
-    if (!p) return fail('password', 'اكتب الرمز')
-    if (p.length < 3) {
-      return fail('password', 'الرمز قصير - 3 حروف على الأقل')
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      return fail('email', 'أدخل بريداً إلكترونياً صحيحاً.')
+    }
+    if (!password) return fail('password', 'أدخل كلمة المرور.')
+    if (authMode === 'signup' && password.length < 6) {
+      return fail('password', 'كلمة المرور يجب أن تحتوي على 6 أحرف على الأقل.')
+    }
+    if (!supabase) {
+      fail('general', 'تسجيل الدخول غير مهيأ. تحقق من إعدادات Supabase للمشروع.')
+      return
     }
 
     setErrors({})
+    setNotice('')
     setLoading(true)
+    sessionStorage.removeItem('just_logged_out')
 
-    await new Promise((resolve) => setTimeout(resolve, 800))
+    try {
+      if (authMode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({
+          email: normalizedEmail,
+          password,
+          options: {
+            data: { full_name: normalizedName, name: normalizedName },
+            emailRedirectTo: `${window.location.origin}/login`,
+          },
+        })
+        if (error) throw error
 
-    setLoading(false)
-
-    startLoading(
-      u,
-      u,
-      'user_' + Date.now(),
-      null,
-      u,
-      'normal'
-    )
+        if (data.session) {
+          startLoading(data.session)
+        } else {
+          setNotice('تم إنشاء الحساب. تحقّق من بريدك الإلكتروني لتأكيده، ثم سجّل الدخول.')
+          setAuthMode('login')
+          setPassword('')
+        }
+      } else {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: normalizedEmail,
+          password,
+        })
+        if (error) throw error
+        startLoading(data.session)
+      }
+    } catch (error) {
+      fail('general', getAuthErrorMessage(error))
+    } finally {
+      setLoading(false)
+    }
   }
 
   const stage =
@@ -429,6 +427,11 @@ export default function Login() {
         border: 1px solid #f2c9d4; background: #fff4f7;
         color: #a7284a; border-radius: 13px; padding: 12px;
         text-align: center; font-size: 12px;
+      }
+      .login-success {
+        border: 1px solid #c8eadb; background: #f0fbf5;
+        color: #176b48; border-radius: 13px; padding: 12px;
+        text-align: center; font-size: 12px; line-height: 1.8;
       }
       .online-dot {
         display: inline-block; width: 7px; height: 7px;
@@ -622,14 +625,19 @@ export default function Login() {
             </div>
           </div>
 
-          <h1 className="mt-7 text-2xl font-bold">مرحباً بك</h1>
+          <h1 className="mt-7 text-2xl font-bold">
+            {authMode === 'signup' ? 'أنشئ حسابك' : 'مرحباً بك'}
+          </h1>
           <p className="mt-2 text-xs text-[var(--muted)]">
-            سجّل دخولك للوصول إلى مساحتك التعليمية
+            {authMode === 'signup'
+              ? 'انضم إلى رفيق وابدأ رحلتك التعليمية'
+              : 'سجّل دخولك للوصول إلى مساحتك التعليمية'}
           </p>
 
           <button
             type="button"
             onClick={loginWithGoogle}
+            disabled={loading}
             className="mt-6 flex h-[54px] w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--line)] bg-white/90 text-[13px] font-bold shadow-sm transition hover:-translate-y-0.5 hover:border-[#8c75df]"
           >
             <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
@@ -638,7 +646,7 @@ export default function Login() {
               <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
               <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
             </svg>
-            تسجيل الدخول عبر Google
+            المتابعة باستخدام Google
           </button>
 
           <div className="my-6 flex items-center gap-3">
@@ -647,30 +655,61 @@ export default function Login() {
             <div className="h-px flex-1 bg-[var(--line)]" />
           </div>
 
-          <div className="space-y-3">
+          <form onSubmit={handleSubmit} className="space-y-3">
+            {authMode === 'signup' && (
+              <div>
+                <div className="relative">
+                  <input
+                    value={fullName}
+                    onChange={(event) => {
+                      setFullName(event.target.value)
+                      if (errors.fullName || errors.general) setErrors({})
+                      setNotice('')
+                    }}
+                    placeholder="الاسم الكامل"
+                    autoComplete="name"
+                    autoFocus
+                    className={`login-field ${errors.fullName ? 'bad' : ''}`}
+                  />
+                  <span className="absolute left-4 top-1/2 -translate-y-1/2 opacity-60">
+                    <RafeeqIcon name="user" size={16} />
+                  </span>
+                </div>
+                {errors.fullName && (
+                  <p className="mt-1.5 px-1 text-[11px] text-rose-700">
+                    {errors.fullName}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div>
               <div className="relative">
                 <input
-                  value={username}
-                  onChange={(e) => {
-                    setUsername(e.target.value)
-                    if (errors.username || errors.general) setErrors({})
+                  value={email}
+                  onChange={(event) => {
+                    setEmail(event.target.value)
+                    if (errors.email || errors.general) setErrors({})
+                    setNotice('')
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') passRef.current?.focus()
                   }}
-                  placeholder="البريد الإلكتروني أو المعرف"
-                  autoComplete="username"
-                  autoFocus
-                  className={`login-field ${errors.username ? 'bad' : ''}`}
+                  type="email"
+                  dir="ltr"
+                  placeholder="البريد الإلكتروني"
+                  autoComplete="email"
+                  autoFocus={authMode === 'login'}
+                  required
+                  className={`login-field ${errors.email ? 'bad' : ''}`}
                 />
                 <span className="absolute left-4 top-1/2 -translate-y-1/2 opacity-60">
                   <RafeeqIcon name="mail" size={16} />
                 </span>
               </div>
-              {errors.username && (
+              {errors.email && (
                 <p className="mt-1.5 px-1 text-[11px] text-rose-700">
-                  {errors.username}
+                  {errors.email}
                 </p>
               )}
             </div>
@@ -683,16 +722,16 @@ export default function Login() {
                   onChange={(e) => {
                     setPassword(e.target.value)
                     if (errors.password || errors.general) setErrors({})
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleLogin()
+                    setNotice('')
                   }}
                   onKeyUp={(e) =>
                     setCapsOn(e.getModifierState?.('CapsLock') || false)
                   }
                   type={showPass ? 'text' : 'password'}
                   placeholder="كلمة المرور"
-                  autoComplete="current-password"
+                  autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                  minLength={authMode === 'signup' ? 6 : undefined}
+                  required
                   className={`login-field ${errors.password ? 'bad' : ''}`}
                 />
 
@@ -733,9 +772,10 @@ export default function Login() {
               )}
             </AnimatePresence>
 
+            {notice && <div className="login-success" role="status">{notice}</div>}
+
             <button
-              type="button"
-              onClick={handleLogin}
+              type="submit"
               disabled={loading}
               className="btn-gradient mt-2 h-[54px] w-full rounded-2xl text-sm font-bold"
             >
@@ -745,10 +785,31 @@ export default function Login() {
                   جاري التحقق...
                 </span>
               ) : (
-                'تسجيل الدخول'
+                authMode === 'signup' ? 'إنشاء حساب' : 'تسجيل الدخول'
               )}
             </button>
-          </div>
+          </form>
+
+          <button
+            type="button"
+            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl py-2 text-xs font-semibold text-[#674bb4] transition hover:bg-[var(--soft)]"
+            onClick={() => {
+              setAuthMode((mode) => mode === 'login' ? 'signup' : 'login')
+              setErrors({})
+              setNotice('')
+              setPassword('')
+            }}
+          >
+            <span className="relative inline-flex">
+              <RafeeqIcon name="user" size={16} />
+              <span className="absolute -left-1 -top-1 grid h-2.5 w-2.5 place-items-center rounded-full bg-white text-[#674bb4]">
+                <RafeeqIcon name="plus" size={9} weight="bold" />
+              </span>
+            </span>
+            {authMode === 'signup'
+              ? 'لديك حساب؟ سجّل الدخول'
+              : 'ليس لديك حساب؟ أنشئ حساباً جديداً'}
+          </button>
 
           <div className="mt-6 border-t border-[var(--line)] pt-4 text-center text-[10px] text-[var(--muted)]">
             رفيق AI · مساحة تعلّم مصممة لأجلك

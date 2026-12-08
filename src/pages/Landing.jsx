@@ -558,7 +558,10 @@ export default function Landing() {
         <div className="landing-container landing-footer-inner">
           <BrandLink onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })} />
           <p>من المعرفة إلى الفهم، ومن الفهم إلى التطبيق.</p>
-          <span>© {new Date().getFullYear()} رفيق AI</span>
+          <div className="landing-footer-meta">
+            <span>© {new Date().getFullYear()} رفيق AI</span>
+            <span className="landing-footer-credit" dir="ltr">Developed by:Ahmad Bendago</span>
+          </div>
         </div>
       </footer>
     </div>
